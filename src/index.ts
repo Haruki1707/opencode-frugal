@@ -209,7 +209,7 @@ function priceTag(cost: readonly CostTier[] | undefined): string {
   return `$${fmt(input)}/$${fmt(output)}${(cost?.length ?? 0) > 1 ? "+" : ""}`
 }
 
-function report(keep: Set<string>, shown: number): string {
+function report(keep: Set<string>, shown: number, providers: string[]): string {
   const lines = ["**opencode-frugal — programming filter status**", ""]
   for (const name of Object.keys(status) as SourceName[]) {
     const s = status[name]
@@ -218,11 +218,39 @@ function report(keep: Set<string>, shown: number): string {
       `- ${label}: ${s.ok ? "ok" : "FAILED"} — ${s.count} tagged${s.at ? `, ${new Date(s.at).toLocaleString()}` : ""}${s.error && !s.ok ? ` (${s.error})` : ""}`,
     )
   }
-  lines.push("", `Union: ${keep.size} programming models`, `Shown in /models: ${shown}`)
+  lines.push(
+    "",
+    `Union: ${keep.size} programming models`,
+    `Shown in /models: ${shown}`,
+    `Providers: ${providers.join(", ") || "(none found)"}`,
+  )
   if (keep.size === 0) lines.push("", "Nothing fetched yet, so no filtering is applied.")
   return lines.join("\n")
 }
 
+// ---------------------------------------------------------------------------
+// Provider resolution
+// OpenCode can expose OpenRouter under a connection-specific provider ID
+// (e.g. `console-openrouter`) rather than the literal `openrouter`. Those
+// providers still declare `canonical: "openrouter"`, so every feature resolves
+// targets by canonical ID instead of hard-coding one provider ID.
+// ---------------------------------------------------------------------------
+
+const OPENROUTER = "openrouter"
+
+interface ProviderIdentity {
+  id: string
+  canonical?: string
+}
+
+function isOpenRouter(provider: ProviderIdentity): boolean {
+  return provider.id === OPENROUTER || provider.canonical === OPENROUTER
+}
+
+/** Provider IDs (`openrouter` and any canonical aliases) that point at OpenRouter. */
+function openRouterProviderIDs(providers: readonly ProviderIdentity[]): string[] {
+  return providers.filter(isOpenRouter).map((provider) => provider.id)
+}
 
 // ---------------------------------------------------------------------------
 // Plugin
@@ -243,20 +271,24 @@ export default Plugin.define({
     // price against throughput, latency, and reliability.
     if (floorEnabled) {
       await ctx.provider.transform((editor) => {
-        const record = editor.get("openrouter")
-        if (!record) return
+        const providerIDs = openRouterProviderIDs(editor.list().map((record) => record.provider))
+        if (providerIDs.length === 0) return
         let touched = 0
-        for (const modelID of record.models.keys()) {
-          editor.models.update("openrouter", modelID, (model) => {
-            const variants = (model.variants ??= [])
-            if (Array.isArray(variants) && !variants.some((v) => v && v.id === "floor")) {
-              variants.push({
-                id: Model.VariantID.make("floor"),
-                body: { provider: { sort: "price" } },
-              })
-              touched += 1
-            }
-          })
+        for (const providerID of providerIDs) {
+          const record = editor.get(providerID)
+          if (!record) continue
+          for (const modelID of record.models.keys()) {
+            editor.models.update(providerID, modelID, (model) => {
+              const variants = (model.variants ??= [])
+              if (Array.isArray(variants) && !variants.some((v) => v && v.id === "floor")) {
+                variants.push({
+                  id: Model.VariantID.make("floor"),
+                  body: { provider: { sort: "price" } },
+                })
+                touched += 1
+              }
+            })
+          }
         }
         if (touched > 0) {
           console.log(`[opencode-frugal] registered #floor variant on ${touched} openrouter model(s)`)
@@ -288,7 +320,13 @@ export default Plugin.define({
       await refresh()
 
       await ctx.model.transform((editor) => {
-        for (const model of editor.list("openrouter")) {
+        const providerIDs = new Set(
+          openRouterProviderIDs(editor.provider.list().map((record) => record.provider)),
+        )
+        if (providerIDs.size === 0) providerIDs.add(OPENROUTER)
+
+        for (const model of editor.list()) {
+          if (!providerIDs.has(model.providerID)) continue
           editor.update(model.providerID, model.id, (draft) => {
             // Disable instead of remove: recoverable and survives refreshes.
             if (filterEnabled && keep.size > 0) draft.enabled = keep.has(model.id)
@@ -307,14 +345,22 @@ export default Plugin.define({
           description: "Re-check the OpenRouter programming-model sources and show their status",
           execute: async ({ sessionID }) => {
             await refresh()
+
+            const providers = await ctx.provider.list()
+            const providerIDs = openRouterProviderIDs(providers.data ?? [])
+            const targets = new Set(providerIDs.length > 0 ? providerIDs : [OPENROUTER])
+
             const models = (await ctx.model.list()) as unknown as {
               data?: { providerID?: string; enabled?: boolean }[]
             }
             const list = Array.isArray(models) ? models : (models?.data ?? [])
             const shown = list.filter(
-              (model) => model.providerID === "openrouter" && model.enabled !== false,
+              (model) =>
+                typeof model.providerID === "string" &&
+                targets.has(model.providerID) &&
+                model.enabled !== false,
             ).length
-            await ctx.session.synthetic({ sessionID, text: report(keep, shown) })
+            await ctx.session.synthetic({ sessionID, text: report(keep, shown, [...targets]) })
           },
         })
       })
@@ -441,11 +487,16 @@ export default Plugin.define({
             )
           }
 
+          const providers = await ctx.provider.list()
+          const providerPrefix = openRouterProviderIDs(providers.data ?? [])[0] ?? OPENROUTER
+
           lines.push(
             "",
             "Prices are OpenRouter list prices per million tokens; cache reads are usually cheaper. " +
               "Coding is the Artificial Analysis coding index (0-100) or a Design Arena code ELO when the index is unavailable. " +
-              "Selecting the `#floor` variant (e.g. `openrouter/" +
+              "Selecting the `#floor` variant (e.g. `" +
+              providerPrefix +
+              "/" +
               shown[0].model.id +
               "#floor`) makes OpenRouter route each request to the cheapest provider for that model.",
           )

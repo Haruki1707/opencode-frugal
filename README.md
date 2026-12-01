@@ -15,7 +15,8 @@ built for coding and development work — no chat toys, no image generators. Thi
   build that list: the tag-based list the [openrouter.ai](https://openrouter.ai) website itself uses
   (~48 models) and the documented API's curated programming category (~20). If one source fails, the
   other still applies; if both fail, the last good list is kept (fail open). Models are **disabled**,
-  never removed, so nothing is lost permanently.
+  never removed, so nothing is lost permanently. OpenRouter is matched by its canonical provider ID,
+  so connection-specific providers such as `console-openrouter` are filtered too.
 - The `frugal_prices` tool defaults to the programming category; set `category: "all"` to see every
   model, or pass any other [OpenRouter category](https://openrouter.ai/models).
 
